@@ -91,6 +91,7 @@ Folders:
 The portal now supports:
 
 - manual torrent intake by pasted magnet or torrent URL
+- `.torrent` file upload from the portal
 - RSS feed add/remove without rebuilds
 - immediate `Poll RSS Now`
 - immediate `Run Takeout Scan`

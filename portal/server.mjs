@@ -104,6 +104,85 @@ function parseFormBody(request) {
   });
 }
 
+function readRequestBuffer(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => resolve(Buffer.concat(chunks)));
+    request.on('error', reject);
+  });
+}
+
+async function parseMultipartForm(request) {
+  const contentType = String(request.headers['content-type'] || '');
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+  if (!boundaryMatch) {
+    throw new Error('missing multipart boundary');
+  }
+
+  const boundary = boundaryMatch[1] || boundaryMatch[2];
+  const body = await readRequestBuffer(request);
+  const marker = Buffer.from(`--${boundary}`);
+  const result = { fields: new Map(), files: [] };
+
+  let cursor = 0;
+  while (cursor < body.length) {
+    const boundaryIndex = body.indexOf(marker, cursor);
+    if (boundaryIndex === -1) break;
+    cursor = boundaryIndex + marker.length;
+
+    if (body.subarray(cursor, cursor + 2).equals(Buffer.from('--'))) {
+      break;
+    }
+    if (body.subarray(cursor, cursor + 2).equals(Buffer.from('\r\n'))) {
+      cursor += 2;
+    }
+
+    const headerEnd = body.indexOf(Buffer.from('\r\n\r\n'), cursor);
+    if (headerEnd === -1) break;
+    const headerText = body.subarray(cursor, headerEnd).toString('utf8');
+    cursor = headerEnd + 4;
+
+    const nextBoundary = body.indexOf(marker, cursor);
+    if (nextBoundary === -1) break;
+    let partBody = body.subarray(cursor, nextBoundary);
+    if (partBody.subarray(-2).equals(Buffer.from('\r\n'))) {
+      partBody = partBody.subarray(0, partBody.length - 2);
+    }
+
+    const disposition = headerText
+      .split('\r\n')
+      .find((line) => line.toLowerCase().startsWith('content-disposition:'));
+    if (!disposition) {
+      cursor = nextBoundary;
+      continue;
+    }
+
+    const nameMatch = disposition.match(/name="([^"]+)"/i);
+    if (!nameMatch) {
+      cursor = nextBoundary;
+      continue;
+    }
+    const fieldName = nameMatch[1];
+    const fileMatch = disposition.match(/filename="([^"]*)"/i);
+
+    if (fileMatch && fileMatch[1]) {
+      result.files.push({
+        fieldName,
+        filename: fileMatch[1],
+        contentType: headerText.match(/content-type:\s*([^\r\n]+)/i)?.[1] || 'application/octet-stream',
+        buffer: Buffer.from(partBody)
+      });
+    } else {
+      result.fields.set(fieldName, partBody.toString('utf8'));
+    }
+
+    cursor = nextBoundary;
+  }
+
+  return result;
+}
+
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -286,6 +365,31 @@ async function transmissionRpc(method, args = {}) {
   throw new Error('Transmission RPC session negotiation failed');
 }
 
+async function queueTorrentSource(source) {
+  const normalized = String(source || '').trim();
+  if (!normalized) {
+    throw new Error('missing torrent source');
+  }
+  return transmissionRpc('torrent-add', {
+    filename: normalized,
+    'download-dir': '/downloads'
+  });
+}
+
+async function queueTorrentFile(file) {
+  if (!file?.buffer?.length) {
+    throw new Error('missing torrent file');
+  }
+  if (!/\.torrent$/i.test(file.filename || '')) {
+    throw new Error('upload must be a .torrent file');
+  }
+  return transmissionRpc('torrent-add', {
+    metainfo: file.buffer.toString('base64'),
+    paused: false,
+    'download-dir': '/downloads'
+  });
+}
+
 function renderFlash(searchParams) {
   const ok = searchParams.get('ok');
   const error = searchParams.get('error');
@@ -397,9 +501,13 @@ function renderPage(summary, searchParams) {
             <div class="control-body">Paste a magnet link or torrent URL and forward it straight into Transmission.</div>
             <form method="post" action="/api/torrent">
               <input name="source" placeholder="magnet:?xt=urn:btih:... or https://example/file.torrent" />
-              <button type="submit">Send To Transmission</button>
+              <button type="submit">Queue Link</button>
             </form>
-            <div class="status-line">RSS feeds configured: ${summary.feeds.length}</div>
+            <form method="post" action="/api/torrent-file" enctype="multipart/form-data">
+              <input name="torrent" type="file" accept=".torrent,application/x-bittorrent" />
+              <button type="submit" class="ghost">Upload Torrent File</button>
+            </form>
+            <div class="status-line">Manual intake is direct to Transmission. RSS feed count: ${summary.feeds.length}</div>
           </div>
         </section>
         <div class="section-title">Controls</div>
@@ -460,11 +568,7 @@ const server = createServer(async (request, response) => {
         const body = await parseFormBody(request);
         source = String(body.get('source') || '').trim();
       }
-      if (!source) throw new Error('missing torrent source');
-      const result = await transmissionRpc('torrent-add', {
-        filename: source,
-        'download-dir': '/downloads'
-      });
+      const result = await queueTorrentSource(source);
       if (isJsonRequest(request)) {
         sendJson(response, 200, result);
       } else {
@@ -477,6 +581,19 @@ const server = createServer(async (request, response) => {
       } else {
         sendRedirect(response, flashLocation(requestUrl, 'error', error instanceof Error ? error.message : 'torrent add failed'));
       }
+      return;
+    }
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/torrent-file') {
+    try {
+      const multipart = await parseMultipartForm(request);
+      const torrentFile = multipart.files.find((file) => file.fieldName === 'torrent') || multipart.files[0];
+      await queueTorrentFile(torrentFile);
+      sendRedirect(response, flashLocation(requestUrl, 'ok', 'Torrent file uploaded to Transmission'));
+      return;
+    } catch (error) {
+      sendRedirect(response, flashLocation(requestUrl, 'error', error instanceof Error ? error.message : 'torrent upload failed'));
       return;
     }
   }
