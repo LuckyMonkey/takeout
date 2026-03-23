@@ -1,0 +1,144 @@
+services:
+  takeout-portal:
+    image: node:20-bookworm-slim
+    container_name: takeout-portal
+    working_dir: /app
+    environment:
+      TZ: ${TZ:-America/New_York}
+      PORT: "32400"
+      DATA_ROOT: /data
+      STACK_NAME: "Takeout"
+      STORAGE_PATH_LABEL: ${MEDIA_ROOT:-./data/media}
+      MEDIA_PUBLIC_ORIGIN: ${MEDIA_PUBLIC_ORIGIN:-http://fridge.local:32400}
+      JELLYFIN_URL: ${JELLYFIN_URL:-http://fridge.local:8096/web/}
+      TRANSMISSION_WEB_URL: ${TRANSMISSION_WEB_URL:-http://fridge.local:9091/transmission/web/}
+      GERBERA_URL: ${GERBERA_URL:-http://fridge.local:49494/}
+      FILEBROWSER_URL: ${FILEBROWSER_URL:-http://fridge.local:8087/}
+      RSS_URL: ${RSS_URL:-http://fridge.local:5050/}
+      TRANSMISSION_RPC_URL: ${TRANSMISSION_RPC_URL:-http://takeout-transmission:9091/transmission/rpc}
+      TRANSMISSION_USER: ${TRANSMISSION_USER:-fridge}
+      TRANSMISSION_PASS: ${TRANSMISSION_PASS:-fridge}
+      RSS_FEED_URLS: ${RSS_FEED_URLS:-}
+      STATE_ROOT: /state
+    command: ["node", "server.mjs"]
+    volumes:
+      - ./portal:/app:ro
+      - ${MEDIA_ROOT:-./data/media}:/data:ro
+      - takeout_runtime_state:/state
+    ports:
+      - "32400:32400"
+    restart: unless-stopped
+
+  takeout-transmission:
+    image: lscr.io/linuxserver/transmission:latest
+    container_name: takeout-transmission
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-America/New_York}
+      USER: ${TRANSMISSION_USER:-fridge}
+      PASS: ${TRANSMISSION_PASS:-fridge}
+      PEERPORT: ${TRANSMISSION_PEER_PORT:-51413}
+      WHITELIST: ${TRANSMISSION_WHITELIST:-127.0.0.1,192.168.*.*,10.*.*.*,172.16.*.*,172.17.*.*,172.18.*.*,172.19.*.*,172.2*.*.*,172.30.*.*,172.31.*.*}
+      HOST_WHITELIST: ${TRANSMISSION_HOST_WHITELIST:-fridge.local,localhost}
+    volumes:
+      - takeout_transmission_config:/config
+      - ${MEDIA_ROOT:-./data/media}/originals:/downloads
+      - ${MEDIA_ROOT:-./data/media}/watch:/watch
+      - ${MEDIA_ROOT:-./data/media}/incoming:/incomplete
+    ports:
+      - "9091:9091"
+      - "51413:51413"
+      - "51413:51413/udp"
+    restart: unless-stopped
+
+  takeout-jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: takeout-jellyfin
+    environment:
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      - takeout_jellyfin_config:/config
+      - takeout_jellyfin_cache:/cache
+      - ${MEDIA_ROOT:-./data/media}/takeout:/media/universal:ro
+      - ${MEDIA_ROOT:-./data/media}/originals:/media/originals:ro
+    ports:
+      - "8096:8096"
+    restart: unless-stopped
+
+  takeout-gerbera:
+    image: gerbera/gerbera:3.1.1-transcoding
+    container_name: takeout-gerbera
+    network_mode: host
+    environment:
+      TZ: ${TZ:-America/New_York}
+    volumes:
+      - ${MEDIA_ROOT:-./data/media}/takeout:/media:ro
+      - takeout_gerbera_config:/config
+      - takeout_gerbera_data:/var/lib/gerbera
+    restart: unless-stopped
+
+  takeout-filebrowser:
+    image: filebrowser/filebrowser:latest
+    container_name: takeout-filebrowser
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ${MEDIA_ROOT:-./data/media}:/srv
+      - takeout_filebrowser_db:/database
+      - takeout_filebrowser_config:/config
+    ports:
+      - "8087:80"
+    restart: unless-stopped
+
+  takeout-rss:
+    image: python:3.12-slim
+    container_name: takeout-rss
+    working_dir: /app
+    environment:
+      TZ: ${TZ:-America/New_York}
+      RSS_BIND: "0.0.0.0"
+      RSS_PORT: "5050"
+      RSS_FEED_URLS: ${RSS_FEED_URLS:-}
+      RSS_POLL_SECONDS: ${RSS_POLL_SECONDS:-600}
+      TRANSMISSION_RPC_URL: ${TRANSMISSION_RPC_URL:-http://takeout-transmission:9091/transmission/rpc}
+      TRANSMISSION_USER: ${TRANSMISSION_USER:-fridge}
+      TRANSMISSION_PASS: ${TRANSMISSION_PASS:-fridge}
+      STATE_PATH: /state/seen.json
+      FEEDS_PATH: /state/feeds.txt
+    command: ["python", "rss_watcher.py"]
+    volumes:
+      - ./rss:/app:ro
+      - takeout_runtime_state:/state
+    ports:
+      - "5050:5050"
+    restart: unless-stopped
+
+  takeout-flow:
+    image: lscr.io/linuxserver/ffmpeg:latest
+    container_name: takeout-flow
+    environment:
+      TZ: ${TZ:-America/New_York}
+      SOURCE_ROOT: /media/originals
+      TARGET_ROOT: /media/takeout
+      STATE_ROOT: /state
+      TARGET_HEIGHT: ${TARGET_HEIGHT:-1080}
+      SCAN_SECONDS: ${SCAN_SECONDS:-45}
+      CRF: ${TARGET_CRF:-20}
+    entrypoint: ["/bin/sh", "/app/convert_watch.sh"]
+    volumes:
+      - ./convert:/app:ro
+      - ${MEDIA_ROOT:-./data/media}/originals:/media/originals
+      - ${MEDIA_ROOT:-./data/media}/takeout:/media/takeout
+      - ${MEDIA_ROOT:-./data/media}/transcodes:/media/transcodes
+      - takeout_runtime_state:/state
+    restart: unless-stopped
+
+volumes:
+  takeout_transmission_config:
+  takeout_jellyfin_config:
+  takeout_jellyfin_cache:
+  takeout_gerbera_config:
+  takeout_gerbera_data:
+  takeout_filebrowser_db:
+  takeout_filebrowser_config:
+  takeout_runtime_state:
